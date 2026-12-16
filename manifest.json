@@ -1,6 +1,6 @@
 {
-  "name": "Offline 5-Page PDF PWA",
-  "short_name": "PDF Window",
+  "name": "Nocto-PDF PWA",
+  "short_name": "Nocto",
   "start_url": "./index.html",
   "scope": "./",
   "display": "standalone",
