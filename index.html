@@ -1,0 +1,360 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#121212" />
+  <link rel="manifest" href="./manifest.json" />
+  <title>Offline 5-Page PDF PWA</title>
+  <style>
+    :root {
+      --bg: #000;
+      --surface: #0001;
+      --border: #303030;
+      --text: #eaeaea;
+      --muted: #a0a0a0;
+      --accent: #3b82f6;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      min-height: 100dvh;
+      display: flex;
+      flex-direction: column;
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, sans-serif;
+    }
+
+    header.toolbar {
+      position: sticky;
+      top:0;
+      z-index: 10;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px 12px;
+      align-items: center;
+      padding: 10px 14px;
+      background: var(--surface);
+      border-bottom: 1px solid black;
+    }
+
+    .group {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+
+    input[type="file"] {
+      max-width: 100%;
+      color: var(--muted);
+      font-size: 0.9rem;
+    }
+
+    button {
+      background: #262626;
+      color: var(--text);
+      border: 1px solid #424242;
+      border-radius: 6px;
+      padding: 7px 12px;
+      font-size: 0.9rem;
+      cursor: pointer;
+    }
+
+    button:hover:not(:disabled) {
+      border-color: var(--accent);
+    }
+
+    button:disabled {
+      opacity: 0.4;
+      cursor: not-allowed;
+    }
+
+    #status {
+      margin-left: auto;
+      font-size: 0.85rem;
+      color: var(--muted);
+    }
+
+    #viewer {
+      flex: 1;
+      width: 100%;
+      padding: 1px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 16px;
+    }
+
+    .page-slot {
+      width: 100%;
+      max-width: 100%;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      background: var(--surface);
+      border: 1px solid black;
+      border-radius: 8px;
+      padding: 10px;
+    }
+
+    .page-label {
+      width: 100%;
+      font-size: 0.78rem;
+      color: var(--muted);
+      margin-bottom: 8px;
+    }
+
+    canvas {
+      display: block;
+      max-width: 100vw;
+      height: fit-content;
+      background: #141414;
+      filter: invert(1);
+    }
+
+    @media (max-width: 600px) {
+      header.toolbar {
+        padding: 8px 10px;
+      }
+
+      #status {
+        margin-left: 0;
+        width: 100%;
+      }
+
+      #viewer {
+        padding: 10px;
+        gap: 12px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <header class="toolbar">
+    <div class="group">
+      <input id="pdf-input" type="file" accept="application/pdf" />
+    </div>
+    <div class="group">
+      <button id="prev-btn" disabled>Prev</button>
+      <button id="next-btn" disabled>Next</button>
+    </div>
+    <span id="status">Offline ready — select a PDF file</span>
+  </header>
+
+  <main id="viewer"></main>
+
+  <script type="module">
+    import * as pdfjsLib from "./lib/pdf.mjs";
+    pdfjsLib.GlobalWorkerOptions.workerSrc = "./lib/pdf.worker.mjs";
+
+    if ("serviceWorker" in navigator) {
+      window.addEventListener("load", () => {
+        navigator.serviceWorker.register("./sw.js").catch((err) => {
+          console.error("Service worker registration failed:", err);
+        });
+      });
+    }
+
+    const WINDOW_RADIUS = 0; // Max 5 pages: [current - 2, current + 2]
+    const MAX_SCALE = 1.75;
+    const MIN_SCALE = 1.2;
+
+    const input = document.getElementById("pdf-input");
+    const prevBtn = document.getElementById("prev-btn");
+    const nextBtn = document.getElementById("next-btn");
+    const status = document.getElementById("status");
+    const viewer = document.getElementById("viewer");
+
+    let pdfDoc = null;
+    let currentPage = 1;
+    let lastFitWidth = 0;
+
+    // Map<pageNum, { element: HTMLElement, pageProxy: PDFPageProxy, renderTask: RenderTask | null, renderedWidth: number }>
+    const activePages = new Map();
+
+    function getAvailableWidth() {
+      const style = getComputedStyle(viewer);
+      const padX = parseFloat(style.paddingLeft || "0") + parseFloat(style.paddingRight || "0");
+      return Math.max(240, viewer.clientWidth - padX - 24);
+    }
+
+    function computeResponsiveScale(pageProxy, availableWidth) {
+      const baseViewport = pageProxy.getViewport({ scale: 1 });
+      const fitScale = availableWidth / baseViewport.width;
+      return Math.min(MAX_SCALE, Math.max(MIN_SCALE, fitScale));
+    }
+
+    function getWindowRange(center, total) {
+      return {
+        start: Math.max(1, center - WINDOW_RADIUS),
+        end: Math.min(total, center + WINDOW_RADIUS),
+      };
+    }
+
+    async function evictPage(pageNum) {
+      const entry = activePages.get(pageNum);
+      if (!entry) return;
+      activePages.delete(pageNum);
+
+      if (entry.renderTask && typeof entry.renderTask.cancel === "function") {
+        try {
+          entry.renderTask.cancel();
+        } catch (_) {}
+      }
+
+      const canvas = entry.element.querySelector("canvas");
+      if (canvas) {
+        canvas.width = 0;
+        canvas.height = 0;
+      }
+      entry.element.remove();
+
+      if (entry.pageProxy && typeof entry.pageProxy.cleanup === "function") {
+        entry.pageProxy.cleanup();
+      }
+    }
+
+    async function renderIntoEntry(entry, pageNum, availableWidth) {
+      if (entry.renderTask && typeof entry.renderTask.cancel === "function") {
+        try {
+          entry.renderTask.cancel();
+        } catch (_) {}
+      }
+
+      const scale = computeResponsiveScale(entry.pageProxy, availableWidth);
+      const viewport = entry.pageProxy.getViewport({ scale });
+      const canvas = entry.element.querySelector("canvas");
+
+      canvas.width = Math.floor(viewport.width);
+      canvas.height = Math.floor(viewport.height);
+      entry.renderedWidth = availableWidth;
+
+      const task = entry.pageProxy.render({
+        canvasContext: canvas.getContext("2d"),
+        viewport,
+      });
+      entry.renderTask = task;
+
+      try {
+        await task.promise;
+      } catch (err) {
+        if (err?.name !== "RenderingCancelledException") {
+          console.error(`Page ${pageNum} render error:`, err);
+        }
+      }
+    }
+
+    async function mountPage(pageNum, availableWidth) {
+      if (activePages.has(pageNum)) return;
+
+      const pageProxy = await pdfDoc.getPage(pageNum);
+      const { start, end } = getWindowRange(currentPage, pdfDoc.numPages);
+      if (pageNum < start || pageNum > end || activePages.has(pageNum)) {
+        pageProxy.cleanup();
+        return;
+      }
+
+      const slot = document.createElement("section");
+      slot.className = "page-slot";
+      slot.dataset.page = String(pageNum);
+
+      const label = document.createElement("div");
+      label.className = "page-label";
+//      label.textContent = `Page ${pageNum} / ${pdfDoc.numPages}`;
+
+      const canvas = document.createElement("canvas");
+      slot.append(canvas);
+
+      let placed = false;
+      for (const child of viewer.children) {
+        if (Number(child.dataset.page) > pageNum) {
+          viewer.insertBefore(slot, child);
+          placed = true;
+          break;
+        }
+      }
+      if (!placed) {
+        viewer.appendChild(slot);
+      }
+
+      const entry = {
+        element: slot,
+        pageProxy,
+        renderTask: null,
+        renderedWidth: availableWidth,
+      };
+      activePages.set(pageNum, entry);
+
+      await renderIntoEntry(entry, pageNum, availableWidth);
+    }
+
+    async function syncWindow(targetPage, forceResize = false) {
+      if (!pdfDoc) return;
+      currentPage = Math.min(Math.max(1, targetPage), pdfDoc.numPages);
+      const availableWidth = getAvailableWidth();
+      const { start, end } = getWindowRange(currentPage, pdfDoc.numPages);
+
+      for (const existingPage of Array.from(activePages.keys())) {
+        if (existingPage < start || existingPage > end) {
+          await evictPage(existingPage);
+        }
+      }
+
+      const ops = [];
+      for (let p = start; p <= end; p++) {
+        if (!activePages.has(p)) {
+          ops.push(mountPage(p, availableWidth));
+        } else if (forceResize && Math.abs(activePages.get(p).renderedWidth - availableWidth) > 12) {
+          ops.push(renderIntoEntry(activePages.get(p), p, availableWidth));
+        }
+      }
+
+      await Promise.all(ops);
+      lastFitWidth = availableWidth;
+
+      prevBtn.disabled = currentPage <= 1;
+      nextBtn.disabled = currentPage >= pdfDoc.numPages;
+      status.textContent = `Page ${currentPage}/${pdfDoc.numPages} • Window ${start}-${end}`;
+    }
+
+    let resizeTimer = null;
+    window.addEventListener("resize", () => {
+      if (!pdfDoc) return;
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => {
+        const w = getAvailableWidth();
+        if (Math.abs(w - lastFitWidth) > 12) {
+          syncWindow(currentPage, true);
+        }
+      }, 150);
+    });
+
+    prevBtn.addEventListener("click", () => syncWindow(currentPage - 1));
+    nextBtn.addEventListener("click", () => syncWindow(currentPage + 1));
+
+    input.addEventListener("change", async (event) => {
+      const file = event.target.files?.[0];
+      if (!file) return;
+
+      for (const p of Array.from(activePages.keys())) {
+        await evictPage(p);
+      }
+      if (pdfDoc) {
+        await pdfDoc.destroy();
+        pdfDoc = null;
+      }
+
+      status.textContent = "Loading PDF...";
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      pdfDoc = await pdfjsLib.getDocument({ data: bytes }).promise;
+      await syncWindow(1, true);
+    });
+  </script>
+</body>
+</html>
