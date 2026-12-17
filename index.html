@@ -105,15 +105,15 @@
       }
 
       .page-slot {
-        width: 100%;
-        max-width: 100%;
+        max-width: 100vw;
+        max-height: 100vh;
         display: flex;
-        flex-direction: column;
+        flex-direction: row;
         align-items: self-start;
         background: var(--surface);
-        border: 1px solid black;
+        border: 1px solid white;
         border-radius: 8px;
-        padding: 10px;
+        padding: 0;
         overflow: scroll;
       }
 
@@ -159,7 +159,7 @@
         width: min(340px, 88vw);
         height: 100dvh;
         background: #18181844;
-        backdrop-filter:blur(4px);
+        backdrop-filter: blur(4px);
         border-left: 1px solid var(--border);
         display: flex;
         flex-direction: column;
@@ -216,7 +216,7 @@
         width: 100%;
         text-align: left;
         background: #21212133;
-        backdrop-filter:blur(2px);
+        backdrop-filter: blur(2px);
         border: 1px solid #323232;
         border-radius: 6px;
         padding: 7px 10px;
@@ -239,6 +239,7 @@
         font-size: 0.78rem;
         color: var(--muted);
       }
+      
       @media (orientation: portrait) {
         header.toolbar {
           background: #0001;
@@ -259,15 +260,18 @@
           gap: 12px;
         }
         .page-slot {
-          overflow: scroll;
+            overflow: scroll;
         }
         canvas {
           overflow: scroll;
           width: auto;
-          height: 100%;
+          height: 100vh;
         }
 
         @media (orientation: landscape) {
+          .page-slot {
+            overflow: scroll;
+          }
           canvas {
             height: auto;
             width: 100vw;
@@ -537,7 +541,7 @@
 
       const WINDOW_RADIUS = 0; // Max 5 pages: [current - 2, current + 2]
       const MAX_SCALE = 1.75;
-      const MIN_SCALE = 1.2;
+      const MIN_SCALE = 1.45;
 
       const input = document.getElementById("pdf-input");
       const prevBtn = document.getElementById("prev-btn");
@@ -596,24 +600,75 @@
         }
       }
 
-      async function renderIntoEntry(entry, pageNum, availableWidth) {
+      function getEffectiveDpr(cssWidth, cssHeight) {
+        const nativeDpr = window.devicePixelRatio || 1;
+        // Keep full native DPR (up to 3) unless backing bitmap would exceed ~12 MP
+        const maxPixels = 12_000_000;
+        const targetPixels = cssWidth * cssHeight * nativeDpr * nativeDpr;
+        if (targetPixels <= maxPixels) return nativeDpr;
+        return Math.max(1.5, Math.sqrt(maxPixels / (cssWidth * cssHeight)));
+      }
+
+      async function renderIntoEntry(entry, pageNum, vpKey) {
         if (entry.renderTask && typeof entry.renderTask.cancel === "function") {
           try {
             entry.renderTask.cancel();
           } catch (_) {}
         }
+        let zoomScale = 1.2;
+        let fitMode = "auto"; // "auto" | "width" | "page"
 
-        const scale = computeResponsiveScale(entry.pageProxy, availableWidth);
-        const viewport = entry.pageProxy.getViewport({ scale });
+        function computePageScale(pageProxy) {
+          const base = pageProxy.getViewport({ scale: 1 });
+          const toolbarHeight =
+            document.querySelector("header.toolbar")?.offsetHeight || 48;
+          const padding = 16;
+          const availW = Math.max(200, window.innerWidth - padding);
+          const availH = Math.max(
+            200,
+            window.innerHeight - toolbarHeight - padding,
+          );
+          const widthScale = availW / base.width;
+          const pageScale = Math.min(availW / base.width, availH / base.height);
+          let baseFit;
+          if (fitMode === "width") {
+            baseFit = widthScale;
+          } else if (fitMode === "page") {
+            baseFit = pageScale;
+          } else {
+            // "auto": fit width on mobile/narrow screens, fit full page on wider screens
+            baseFit =
+              window.innerWidth < window.innerHeight ? pageScale : widthScale;
+          }
+          return baseFit * zoomScale;
+        }
+
+        const cssScale = computePageScale(entry.pageProxy);
+        const cssViewport = entry.pageProxy.getViewport({ scale: cssScale });
+        const dpr = getEffectiveDpr(cssViewport.width, cssViewport.height);
+
         const canvas = entry.element.querySelector("canvas");
+        const ctx = canvas.getContext("2d", { alpha: false });
 
-        canvas.width = Math.floor(viewport.width);
-        canvas.height = Math.floor(viewport.height);
-        entry.renderedWidth = availableWidth;
+        // Exact integer backing pixels
+        const outputWidth = Math.round(cssViewport.width * dpr);
+        const outputHeight = Math.round(cssViewport.height * dpr);
 
+        canvas.width = outputWidth;
+        canvas.height = outputHeight;
+
+        // Match CSS size to exact outputWidth / dpr to avoid subpixel resampling blur
+        canvas.style.width = `${outputWidth / dpr}px`;
+        canvas.style.height = `${outputHeight / dpr}px`;
+
+        ctx.imageSmoothingEnabled = false;
+        entry.viewportKey = vpKey;
+
+        const transform = dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : null;
         const task = entry.pageProxy.render({
-          canvasContext: canvas.getContext("2d"),
-          viewport,
+          canvasContext: ctx,
+          viewport: cssViewport,
+          transform,
         });
         entry.renderTask = task;
 
@@ -625,6 +680,36 @@
           }
         }
       }
+
+      // async function renderIntoEntry(entry, pageNum, availableWidth) {
+      //   if (entry.renderTask && typeof entry.renderTask.cancel === "function") {
+      //     try {
+      //       entry.renderTask.cancel();
+      //     } catch (_) {}
+      //   }
+
+      //   const scale = computeResponsiveScale(entry.pageProxy, availableWidth);
+      //   const viewport = entry.pageProxy.getViewport({ scale });
+      //   const canvas = entry.element.querySelector("canvas");
+
+      //   canvas.width = Math.floor(viewport.width);
+      //   canvas.height = Math.floor(viewport.height);
+      //   entry.renderedWidth = availableWidth;
+
+      //   const task = entry.pageProxy.render({
+      //     canvasContext: canvas.getContext("2d"),
+      //     viewport,
+      //   });
+      //   entry.renderTask = task;
+
+      //   try {
+      //     await task.promise;
+      //   } catch (err) {
+      //     if (err?.name !== "RenderingCancelledException") {
+      //       console.error(`Page ${pageNum} render error:`, err);
+      //     }
+      //   }
+      // }
 
       async function mountPage(pageNum, availableWidth) {
         if (activePages.has(pageNum)) return;
@@ -714,8 +799,14 @@
         }, 150);
       });
 
-      prevBtn.addEventListener("click", () => syncWindow(currentPage - 1));
-      nextBtn.addEventListener("click", () => syncWindow(currentPage + 1));
+      prevBtn.addEventListener("click", () => {
+        syncWindow(currentPage - 1);
+        pageJumpInput.value = currentPage;
+      });
+      nextBtn.addEventListener("click", () => {
+        syncWindow(currentPage + 1);
+        pageJumpInput.value = currentPage;
+      });
 
       input.addEventListener("change", async (event) => {
         const file = event.target.files?.[0];
