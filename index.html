@@ -133,7 +133,7 @@
       canvas {
         display: block;
         background: #141414;
-        filter: invert(1);
+        filter: invert(0);
       }
       #status {
         position: fixed;
@@ -239,7 +239,7 @@
         font-size: 0.78rem;
         color: var(--muted);
       }
-      
+
       @media (orientation: portrait) {
         header.toolbar {
           background: #0001;
@@ -260,7 +260,7 @@
           gap: 12px;
         }
         .page-slot {
-            overflow: scroll;
+          overflow: scroll;
         }
         canvas {
           overflow: scroll;
@@ -661,7 +661,8 @@
         canvas.style.width = `${outputWidth / dpr}px`;
         canvas.style.height = `${outputHeight / dpr}px`;
 
-        ctx.imageSmoothingEnabled = false;
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = "high";
         entry.viewportKey = vpKey;
 
         const transform = dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : null;
@@ -822,7 +823,7 @@
 
         status.textContent = "Loading PDF...";
         const bytes = new Uint8Array(await file.arrayBuffer());
-        pdfDoc = await pdfjsLib.getDocument({ data: bytes }).promise;
+        pdfDoc = await pdfjsLib.getDocument({ data: bytes,wasmUrl:"./wasm/" }).promise;
         await syncWindow(1, true);
         currentDocKey = getDocKey(file);
         bookmarks = loadBookmarks(currentDocKey);
