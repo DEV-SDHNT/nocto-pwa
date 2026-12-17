@@ -7,6 +7,6 @@
 - Little Responsive & Minimal UI.
 
 ###### Link to PWA:
-[Nocto](https://dev-sdhnt.github.io/nocto_pwa)
-`https://dev-sdhnt.github.io/nocto_pwa`
+[Nocto](https://dev-sdhnt.github.io/nocto-pwa)
+`https://dev-sdhnt.github.io/nocto-pwa`
 
