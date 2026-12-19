@@ -3,7 +3,7 @@
   "short_name": "Nocto",
   "start_url": "./index.html",
   "scope": "./",
-  "display": "standalone",
+  "display": "fullscreen",
   "background_color": "#121212",
   "theme_color": "#121212",
   "prefer_related_applications": false,
